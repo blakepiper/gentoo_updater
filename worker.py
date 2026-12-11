@@ -205,7 +205,8 @@ def stage(i):
     elif i==1:
         try: resume=json.loads(layout.resume.read_text()).get('resume')
         except FileNotFoundError: return 'skip'
-        if not resume: return 'skip'
+        # Portage can retain the last target after all merges finish.
+        if not resume or not resume.get('mergelist'): return 'skip'
         if resume.get('favorites')!=['@world'] or resume.get('myopts',{}).get('--buildpkgonly'):
             raise RuntimeError('Existing unrelated resume queue. Review emerge --pretend --resume before updating.')
         run(COMMON+'--resume')

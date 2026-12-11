@@ -42,11 +42,23 @@ class Tests(unittest.TestCase):
             with patch.object(w,'preferences',return_value=w.Preferences()),patch.object(w.sys,'argv',['worker.py']),tempfile.TemporaryFile() as lock,patch('builtins.open',return_value=lock),patch.object(w.os,'geteuid',return_value=0),patch.object(w.os,'chdir'),patch.object(w,'stage',fake),patch.object(w,'emit'):
                 self.assertEqual(w.main(),code)
                 self.assertEqual(seen[-1],last)
+    def test_empty_resume(self):
+        import json
+        for target in ('@preserved-rebuild', '@world'):
+            with self.subTest(target=target), patch.object(w,'layout',unittest.mock.Mock()), patch.object(w,'run') as run:
+                w.layout.resume.read_text.return_value=json.dumps({
+                    'resume': {'favorites':[target], 'mergelist':[]}
+                })
+                self.assertEqual(w.stage(1),'skip')
+                run.assert_not_called()
+
     def test_resume(self):
         import json
         for target in ('@world','app-editors/vim'):
             with patch.object(w,'layout',unittest.mock.Mock()),patch.object(w,'run') as run:
-                w.layout.resume.read_text.return_value=json.dumps({'resume':{'favorites':[target]}})
+                w.layout.resume.read_text.return_value=json.dumps({
+                    'resume': {'favorites':[target], 'mergelist':[['ebuild','/','app-editors/vim-9','merge']]}
+                })
                 if target=='@world':
                     w.stage(1)
                     self.assertIn('--resume',run.call_args.args[0])
