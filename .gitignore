@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+*.bak
+*.backup*
+*~
+*.orig
+*.swp
+previous-alias.txt
+durations*.json
+.env
+.venv/
+.pytest_cache/
+.local/

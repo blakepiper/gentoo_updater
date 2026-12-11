@@ -1,0 +1,36 @@
+#!/bin/bash
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+base="$here/../lib/gentoo-updater"
+if [[ -f "$here/dashboard.py" ]]; then
+    base="$here"
+fi
+case "$#:${1-}" in
+    1:--demo) exec /usr/bin/python3 -IB "$base/dashboard.py" --demo ;;
+    1:--help) echo 'Usage: gentoo-update [--demo | --help]'; exit 0 ;;
+    0:) ;;
+    *) echo 'Usage: gentoo-update [--demo | --help]' >&2; exit 2 ;;
+esac
+if [[ $EUID == 0 || $base == "$here" ]]; then
+    echo 'Run the installed gentoo-update as a regular user. Use --demo from a checkout.' >&2
+    exit 1
+fi
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+for file in "$base" "$base"/{dashboard,worker,system_support}.py; do
+    if [[ -L "$file" || $(stat -c '%u' "$file") != 0 ]] || (( 8#$(stat -c '%a' "$file") & 022 )); then
+        echo "Check installation ownership and permissions on $file" >&2
+        exit 1
+    fi
+done
+helper=${GENTOO_UPDATER_AUTH:-}
+if [[ -z $helper ]]; then
+    if command -v sudo >/dev/null; then helper=sudo; else helper=doas; fi
+fi
+case "$helper" in
+    sudo) sudo -v ;;
+    doas) doas /usr/bin/true ;;
+    *) echo 'GENTOO_UPDATER_AUTH must be sudo or doas' >&2; exit 2 ;;
+esac
+export GENTOO_UPDATER_AUTH="$helper"
+exec /usr/bin/python3 -IB "$base/dashboard.py"
