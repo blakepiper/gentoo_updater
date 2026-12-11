@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/gentoo-terminal.svg" width="720" alt="Gentoo logo in purple ASCII terminal art">
+</p>
+
 # Gentoo Updater
 
 A terminal dashboard for native Gentoo Linux. It resumes eligible world builds, syncs repositories, updates world, rebuilds preserved libraries, audits dependencies and services, and reports pending configuration changes.

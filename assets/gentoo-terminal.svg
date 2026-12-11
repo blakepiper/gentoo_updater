@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="296" viewBox="0 0 720 296" role="img" aria-labelledby="title">
+  <title id="title">Gentoo Updater — Gentoo terminal art</title>
+  <rect width="720" height="296" rx="15" fill="#151323"/>
+  <g font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="bold" xml:space="preserve">
+    <text x="25" y="36"><tspan fill="#ac91ff">         -/oyddmdhs+:.</tspan></text>
+    <text x="25" y="50"><tspan fill="#ac91ff">     -o</tspan><tspan fill="#e1d8ff">dNMMMMMMMMNNmhy+</tspan><tspan fill="#ac91ff">-`</tspan></text>
+    <text x="25" y="64"><tspan fill="#ac91ff">   -y</tspan><tspan fill="#e1d8ff">NMMMMMMMMMMMNNNmmdhy</tspan><tspan fill="#ac91ff">+-</tspan></text>
+    <text x="25" y="78"><tspan fill="#ac91ff"> `o</tspan><tspan fill="#e1d8ff">mMMMMMMMMMMMMNmdmmmmddhhy</tspan><tspan fill="#ac91ff">/`</tspan></text>
+    <text x="25" y="92"><tspan fill="#ac91ff"> om</tspan><tspan fill="#e1d8ff">MMMMMMMMMMMN</tspan><tspan fill="#ac91ff">hhyyyo</tspan><tspan fill="#e1d8ff">hmdddhhhd</tspan><tspan fill="#ac91ff">o`</tspan></text>
+    <text x="25" y="106"><tspan fill="#ac91ff">.y</tspan><tspan fill="#e1d8ff">dMMMMMMMMMMd</tspan><tspan fill="#ac91ff">hs++so/s</tspan><tspan fill="#e1d8ff">mdddhhhhdm</tspan><tspan fill="#ac91ff">+`</tspan></text>
+    <text x="25" y="120"><tspan fill="#ac91ff"> oy</tspan><tspan fill="#e1d8ff">hdmNMMMMMMMN</tspan><tspan fill="#ac91ff">dyooy</tspan><tspan fill="#e1d8ff">dmddddhhhhyhN</tspan><tspan fill="#ac91ff">d.</tspan></text>
+    <text x="25" y="134"><tspan fill="#ac91ff">  :o</tspan><tspan fill="#e1d8ff">yhhdNNMMMMMMMNNNmmdddhhhhhyym</tspan><tspan fill="#ac91ff">Mh</tspan></text>
+    <text x="25" y="148"><tspan fill="#ac91ff">    .:</tspan><tspan fill="#e1d8ff">+sydNMMMMMNNNmmmdddhhhhhhmM</tspan><tspan fill="#ac91ff">my</tspan></text>
+    <text x="25" y="162"><tspan fill="#ac91ff">       /m</tspan><tspan fill="#e1d8ff">MMMMMMNNNmmmdddhhhhhmMNh</tspan><tspan fill="#ac91ff">s:</tspan></text>
+    <text x="25" y="176"><tspan fill="#ac91ff">    `o</tspan><tspan fill="#e1d8ff">NMMMMMMMNNNmmmddddhhdmMNhs</tspan><tspan fill="#ac91ff">+`</tspan></text>
+    <text x="25" y="190"><tspan fill="#ac91ff">  `s</tspan><tspan fill="#e1d8ff">NMMMMMMMMNNNmmmdddddmNMmhs</tspan><tspan fill="#ac91ff">/.</tspan></text>
+    <text x="25" y="204"><tspan fill="#ac91ff"> /N</tspan><tspan fill="#e1d8ff">MMMMMMMMNNNNmmmdddmNMNdso</tspan><tspan fill="#ac91ff">:`</tspan></text>
+    <text x="25" y="218"><tspan fill="#ac91ff">+M</tspan><tspan fill="#e1d8ff">MMMMMMNNNNNmmmmdmNMNdso</tspan><tspan fill="#ac91ff">/-</tspan></text>
+    <text x="25" y="232"><tspan fill="#ac91ff">yM</tspan><tspan fill="#e1d8ff">MNNNNNNNmmmmmNNMmhs+/</tspan><tspan fill="#ac91ff">-`</tspan></text>
+    <text x="25" y="246"><tspan fill="#ac91ff">/h</tspan><tspan fill="#e1d8ff">MMNNNNNNNNMNdhs++/</tspan><tspan fill="#ac91ff">-`</tspan></text>
+    <text x="25" y="260"><tspan fill="#ac91ff">`/</tspan><tspan fill="#e1d8ff">ohdmmddhys+++/:</tspan><tspan fill="#ac91ff">.`</tspan></text>
+    <text x="25" y="274"><tspan fill="#ac91ff">  `-//////:--.</tspan></text>
+    <text x="364" y="106" fill="#ac91ff" letter-spacing="3">GENTOO LINUX</text>
+    <text x="361" y="158" fill="#f3efff" font-size="42">Updater</text>
+    <text x="364" y="203" fill="#ded6f6" font-size="17"><tspan fill="#9ce6ce">$ </tspan>gentoo-update --demo<tspan fill="#ac91ff"> ▋</tspan></text>
+  </g>
+</svg>
