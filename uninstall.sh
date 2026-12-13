@@ -9,11 +9,11 @@ if [[ -z $dest && $EUID != 0 ]]; then
 fi
 lib="$dest$prefix/lib/gentoo-updater"
 bin="$dest$prefix/bin/gentoo-update"
-if [[ -L $lib || ! -f $lib/.installed || $(<"$lib/.installed") != gentoo-updater ]]; then
+if [[ -L $lib || -L $lib/.installed || ! -f $lib/.installed || $(<"$lib/.installed") != gentoo-updater ]]; then
     echo 'No recognized installation at this prefix.' >&2
     exit 1
 fi
-for file in "$bin" "$lib"/{dashboard,simulate,system_support,worker}.py "$lib/.installed"; do
+for file in "$bin" "$lib"/{dashboard,simulate,system_support,worker,indexes}.py "$lib/.installed"; do
     if [[ -f $file || -L $file ]]; then unlink "$file"; fi
 done
 rmdir --ignore-fail-on-non-empty "$lib"

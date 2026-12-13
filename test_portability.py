@@ -48,16 +48,17 @@ class Portability(unittest.TestCase):
             self.assertRaises(RuntimeError, host.check_boot_mounts, fstab)
 
     def test_platform_commands(self):
-        with patch.object(worker,'issues',[],create=True), patch.object(worker,'conflict',False,create=True), patch.object(worker,'run') as run:
+        job=worker.Maintenance(host.Preferences())
+        with patch.object(job,'run') as run:
             for loader in ('systemd-boot','refind','limine','none'):
-                with patch.object(worker,'boot',loader):
-                    self.assertEqual(worker.stage(11),'skip')
-            with patch.object(worker,'boot','unknown'):
-                self.assertRaises(RuntimeError, worker.stage, 11)
+                with patch.object(job,'boot',loader):
+                    self.assertEqual(job.stage(worker.Stage.BOOT),'skip')
+            with patch.object(job,'boot','unknown'):
+                self.assertRaises(RuntimeError, job.stage, worker.Stage.BOOT)
             run.assert_not_called()
             for init, binary in [('systemd','systemctl'), ('openrc','rc-status')]:
-                with patch.object(worker,'init',init):
-                    worker.stage(16)
+                with patch.object(job,'init',init):
+                    job.stage(worker.Stage.SERVICES)
                     self.assertEqual(run.call_args.args[0].split()[0],binary)
 
     def test_custom_kernel(self):
@@ -77,9 +78,9 @@ class Portability(unittest.TestCase):
             path = self.make('prefs','[maintenance]\n'+invalid)
             self.assertRaises(ValueError,host.preferences,path)
         path = self.make('prefs','[maintenance]\ndepclean=no\ncache_cleanup=no\n')
-        with patch.object(worker,'cfg',host.preferences(path)):
-            for stage in (9,10,12):
-                self.assertEqual(worker.stage(stage),'skip')
+        job=worker.Maintenance(host.preferences(path))
+        for stage in (worker.Stage.PREVIEW,worker.Stage.REMOVE,worker.Stage.CACHE):
+            self.assertEqual(job.stage(stage),'skip')
 
     def test_portage_paths(self):
         fake = SimpleNamespace(settings=dict(DISTDIR='/srv/download',PKGDIR='/srv/pkg',

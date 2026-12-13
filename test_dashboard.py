@@ -8,8 +8,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(w.cleanup_plan('All selected packages: =app-misc/example-1.0\nNumber to remove: 1'),['=app-misc/example-1.0'])
         for text in ['Number to remove: 11','All selected packages: =sys-kernel/gentoo-kernel-6.1\nNumber to remove: 1','unexpected']:
             self.assertRaises(ValueError,w.cleanup_plan,text)
-        with patch.object(w,'run',return_value='Number to remove: 0'),patch.object(w,'conflict',True,create=True):
-            self.assertRaises(ValueError,w.stage,9)
+        job=w.Maintenance(w.Preferences(depclean=True),conflict=True)
+        with patch.object(job,'run') as run:
+            self.assertEqual(job.stage(w.Stage.PREVIEW),'skip')
+            run.assert_not_called()
+
     def test_checks(self):
         with tempfile.TemporaryFile() as log:
             ui=d.Dashboard(None,log)
@@ -17,11 +20,12 @@ class Tests(unittest.TestCase):
             ui.event('start',16)
             self.assertFalse(ui.warnings)
             ui.event('start',17)
-            ui.parse(b'Number to remove: 2\n')
+            ui.event('finding',['Orphans remain',2])
+            ui.lines=d.Lines()
             self.assertIn('Orphans remain',ui.warnings)
             ui.lines.append('origin')
             for n in range(35000): ui.lines.append(str(n))
-            self.assertEqual(ui.lines[3],'origin')
+            self.assertEqual(ui.lines[0],'origin')
             ui.lines.file.close()
     def test_times(self):
         with tempfile.TemporaryFile() as log:
@@ -32,38 +36,35 @@ class Tests(unittest.TestCase):
             u.i=5
             u.parse(b'>>> Emerging (1 of 2) cat/one-1::gentoo\n')
             self.assertIn('low confidence',u.estimate(time.monotonic())[1])
-            u.lines.file.close()
+            self.assertIsNone(u.lines)
     def test_worker_failure(self):
         for failing,last,code in [(3,17,2),(5,5,1),(12,17,2)]:
             seen=[]
             def fake(i):
                 seen.append(i)
                 if i==failing: raise RuntimeError('simulated')
-            with patch.object(w,'preferences',return_value=w.Preferences()),patch.object(w.sys,'argv',['worker.py']),tempfile.TemporaryFile() as lock,patch('builtins.open',return_value=lock),patch.object(w.os,'geteuid',return_value=0),patch.object(w.os,'chdir'),patch.object(w,'stage',fake),patch.object(w,'emit'):
-                self.assertEqual(w.main(),code)
+            job=w.Maintenance(w.Preferences())
+            with patch.object(job,'stage',fake),patch.object(w,'emit'):
+                self.assertEqual(job.execute(),code)
                 self.assertEqual(seen[-1],last)
+
     def test_empty_resume(self):
-        import json
         for target in ('@preserved-rebuild', '@world'):
-            with self.subTest(target=target), patch.object(w,'layout',unittest.mock.Mock()), patch.object(w,'run') as run:
-                w.layout.resume.read_text.return_value=json.dumps({
-                    'resume': {'favorites':[target], 'mergelist':[]}
-                })
-                self.assertEqual(w.stage(1),'skip')
-                run.assert_not_called()
+            self.assertFalse(w.resume_pending({'resume':{'favorites':[target], 'mergelist':[]}}))
 
     def test_resume(self):
         import json
         for target in ('@world','app-editors/vim'):
-            with patch.object(w,'layout',unittest.mock.Mock()),patch.object(w,'run') as run:
-                w.layout.resume.read_text.return_value=json.dumps({
-                    'resume': {'favorites':[target], 'mergelist':[['ebuild','/','app-editors/vim-9','merge']]}
+            job=w.Maintenance(w.Preferences(),layout=unittest.mock.Mock())
+            with patch.object(job,'run') as run:
+                job.layout.resume.read_text.return_value=json.dumps({
+                    'resume': {'favorites':[target], 'myopts':{}, 'mergelist':[['ebuild','/','app-editors/vim-9','merge']]}
                 })
                 if target=='@world':
-                    w.stage(1)
+                    job.stage(w.Stage.RESUME)
                     self.assertIn('--resume',run.call_args.args[0])
                 else:
-                    self.assertRaises(RuntimeError,w.stage,1)
+                    self.assertRaises(RuntimeError,job.stage,w.Stage.RESUME)
                     run.assert_not_called()
 
     def test_cache(self):
@@ -87,7 +88,10 @@ class Tests(unittest.TestCase):
             settings=SimpleNamespace(repositories=[SimpleNamespace(location=root/'repo')])
             paths=SimpleNamespace(dist=root/'var/cache/distfiles',packages=files,tmp=root/'tmp',db=root/'var/db/pkg')
             with patch.object(portage,'settings',settings),patch.object(w,'portage_layout',return_value=paths),patch.object(w.subprocess,'run') as cmd:
-                w.caches()
+                w.caches(w.Preferences(),preview=True)
+                cmd.assert_not_called()
+                self.assertEqual(len(list((files/'cat/demo').iterdir())),5)
+                w.caches(w.Preferences())
                 self.assertEqual(sorted(p.name for p in (files/'cat/demo').iterdir()),
                                  ['demo-2-1.gpkg.tar','demo-3-2.gpkg.tar'])
                 cmd.assert_called_once_with(['emaint','binhost','--fix'],check=True)
@@ -95,27 +99,32 @@ class Tests(unittest.TestCase):
             self.assertTrue((files/'cat/demo/demo-2-1.gpkg.tar').exists())
 
     def test_gates(self):
-        with patch.object(w,'boot','grub'),patch.object(w,'check_boot_mounts'),patch.object(w,'run') as cmd,patch.object(w,'internal') as internal,patch.object(w,'targets',['=cat/pkg-1'],create=True),patch.object(w,'conflict',False,create=True):
-            for failed in (6,7,8,9):
-                with patch.object(w,'issues',[failed],create=True):
-                    for stage in (10,11,12):
-                        self.assertEqual(w.stage(stage),'skip')
+        job=w.Maintenance(w.Preferences(depclean=True),boot='grub',targets=['=cat/pkg-1'],
+                          layout=unittest.mock.Mock(),snapshot=({},{}))
+        with patch.object(w,'check_boot_mounts'),patch.object(job,'run') as cmd,patch.object(job,'internal') as internal,patch.object(w,'package_state',return_value=job.snapshot):
+            for failed in w.CHECKS:
+                job.issues={failed}
+                for stage in (w.Stage.REMOVE,w.Stage.BOOT,w.Stage.CACHE):
+                    self.assertEqual(job.stage(stage),'skip')
             cmd.assert_not_called()
             internal.assert_not_called()
-            with patch.object(w,'issues',[],create=True):
-                for stage in (10,11,12): w.stage(stage)
-            self.assertEqual(cmd.call_count,2)
+            job.issues.clear()
+            cmd.return_value='All selected packages: =cat/pkg-1\nNumber to remove: 1'
+            for stage in (w.Stage.REMOVE,w.Stage.BOOT,w.Stage.CACHE): job.stage(stage)
+            self.assertEqual(cmd.call_count,3)
+            self.assertIn('--deselect=n',cmd.call_args_list[1].args[0])
             internal.assert_called_once_with('cache')
 
     def test_unknown_kernel(self):
         from pathlib import Path
         images=[Path('vmlinuz-'+os.uname().release),Path('vmlinuz-unrecognized')]
         with patch.object(w.Path,'glob',side_effect=lambda pattern:[p for p in images if p.match(pattern)]),patch.object(w.Path,'is_file',return_value=True):
-            self.assertEqual(w.kernel(),1)
+            self.assertEqual(w.kernel(w.Preferences()),1)
 
     def test_long_line(self):
         with tempfile.TemporaryFile() as log:
             ui=d.Dashboard(None,log)
+            ui.lines=d.Lines()
             for _ in range(32): ui.parse(b'x'*65536)
             self.assertLess(len(ui.pending),65536)
             self.assertEqual(len(ui.lines),32)

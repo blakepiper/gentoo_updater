@@ -127,6 +127,7 @@ def kernel_status(cfg, running, compare):
     if running not in images:
         print('Running image absent from', base)
         review = True
+    check_images = [running]
     for image in sorted(images - {running}):
         def version(value):
             return value.removesuffix('-gentoo-dist').removesuffix('-gentoo')
@@ -135,6 +136,7 @@ def kernel_status(cfg, running, compare):
             print('Cannot compare kernel versions:', image, running)
             review = True
         elif result > 0:
+            check_images.append(image)
             print('Newer kernel available:', image)
             review = True
     if cfg.initramfs != 'none':
@@ -142,7 +144,8 @@ def kernel_status(cfg, running, compare):
                  'initrd.img-{release}','initrd-{release}.img']
         if cfg.initramfs != 'auto':
             names = [cfg.initramfs]
-        if not any((base / name.replace('{release}',running)).is_file() for name in names):
-            print('Missing current initramfs')
-            review = True
+        for release in check_images:
+            if not any((base / name.replace('{release}', release)).is_file() for name in names):
+                print('Missing initramfs for', release)
+                review = True
     return int(review)

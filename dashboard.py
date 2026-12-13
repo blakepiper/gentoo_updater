@@ -1,10 +1,12 @@
-import array, base64, curses as c, datetime, json, os, re, select, shutil, signal
+import math, array, base64, curses as c, datetime, json, os, re, select, shutil, signal
 import statistics, subprocess as sp, sys, tempfile, time, traceback
 from pathlib import Path as P
 sys.path.insert(0,str(P(__file__).resolve().parent))
-from worker import STAGES, package
+from worker import STAGES, Stage
+from indexes import package
 clock=time.monotonic
 demo=sys.argv[1:]==['--demo']
+preview=sys.argv[1:]==['--preview']
 worker=str(P(__file__).resolve().with_name('worker.py'))
 state=P(os.environ.get('XDG_STATE_HOME') or P.home()/'.local/state')/'gentoo-updater'
 
@@ -80,23 +82,59 @@ def temperature():
 class Lines:
     """Disk-backed view. Retain original bytes separately in the session log."""
     def __init__(self):
-        self.file=tempfile.TemporaryFile()
+        self.file=tempfile.TemporaryFile(buffering=65536)
+        self.reading=False
         self.offsets=array.array('Q',[0])
     def append(self,s):
-        self.file.seek(0,2)
-        self.file.write(s.encode())
-        self.offsets.append(self.file.tell())
+        data=s.encode()
+        if self.reading:
+            self.file.seek(0,2)
+            self.reading=False
+        self.file.write(data)
+        self.offsets.append(self.offsets[-1]+len(data))
     def __len__(self): return len(self.offsets)-1
     def __getitem__(self,i):
+        self.reading=True
         self.file.seek(self.offsets[i])
         return self.file.read(self.offsets[i+1]-self.offsets[i]).decode()
+
+def valid_history(data):
+    if not isinstance(data,dict):
+        return {}
+    return {key:values for key,values in data.items()
+            if key in Stage.__members__
+            and isinstance(values,list) and 0<len(values)<=10
+            and all(type(v) in (int,float) and 0<v<10**9 and math.isfinite(v) for v in values)}
+
+
+def filesystems():
+    paths=[P('/')]
+    if not demo:
+        from system_support import portage_layout
+        layout=portage_layout()
+        paths.extend((layout.tmp,layout.dist,layout.packages))
+    unique={}
+    for path in paths:
+        try:
+            unique.setdefault(path.stat().st_dev,path)
+        except OSError:
+            continue
+    result={}
+    for path in unique.values():
+        try: result[path]=shutil.disk_usage(path).free
+        except OSError: continue
+    return result
+
 
 class Dashboard:
     def __init__(self,w,log):
         self.w,self.log=w,log
         self.start=self.since=self.pkgstart=clock()
         self.finished=None
-        self.lines=Lines()
+        self.lines=None
+        self.plain=w is None
+        self.buffer=b''
+        self.display_failed=False
         self.view=self.left=self.top=0
         self.follow=True
         self.details=False
@@ -107,11 +145,15 @@ class Dashboard:
         self.errors=[]
         self.reboot='unknown'
         self.pkg=self.phase=self.cmd=''
-        self.count=self.total=self.i=0
+        self.count=self.total=0
+        self.i=Stage.PREFLIGHT
         self.plan=[]
         self.times={}
         self.pending=b''
-        self.base=shutil.disk_usage('/').free
+        if w:
+            try: self.lines=Lines()
+            except OSError: self.warnings.add('Scrollback unavailable')
+        self.base=filesystems()
         self.old=stats()
         self.highwater=0
         self.sample=0
@@ -120,9 +162,11 @@ class Dashboard:
         self.status='Running'
         self.colors=[0]*5
         self.past={}
-        if not demo:
-            try: self.past=json.loads((state/'durations-v2.json').read_text())
-            except (OSError,ValueError): pass
+        if not demo and not preview:
+            try: self.past=valid_history(json.loads((state/'durations-v3.json').read_text()))
+            except (OSError,ValueError,RecursionError): pass
+        self.weights=[statistics.median(self.past.get(stage.name,[1])) for stage in Stage]
+        self.plan_cache=None
         if w:
             try: c.curs_set(0)
             except c.error: pass
@@ -140,14 +184,20 @@ class Dashboard:
                 self.log=None
                 self.warnings.add('Log incomplete')
                 self.errors.append('Log write failed / '+str(e))
-        if not self.w: sys.stdout.buffer.write(data); sys.stdout.flush()
+        if self.plain:
+            try:
+                sys.stdout.buffer.write(data)
+                sys.stdout.flush()
+            except OSError:
+                self.plain=False
+                self.warnings.add('Console output unavailable')
 
     def note(self,s):
         self.write(('\n'+s+'\n').encode())
         self.append_line(s)
 
     def append_line(self,s):
-        if 'Scrollback unavailable' in self.warnings: return
+        if self.lines is None or 'Scrollback unavailable' in self.warnings: return
         try: self.lines.append(s)
         except OSError as e:
             self.warnings.add('Scrollback unavailable')
@@ -162,35 +212,26 @@ class Dashboard:
         for raw in parts:
             s=re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]','',raw.decode(errors='replace')).expandtabs(4)
             self.append_line(re.sub(r'[\x00-\x1f\x7f-\x9f]','',s))
-            if self.i==4:
+            if self.i==Stage.RESOLVE:
                 m=re.match(r'\[ebuild[^]]*\]\s+(\S+)',s)
-                if m: self.plan.append(package(m[1]))
-            m=re.search(r'>>>\s+(Emerging|Installing|Unmerging)\s+\((\d+) of (\d+)\)\s+(\S+)',s,re.I)
-            if m:
+                if m:
+                    self.plan.append(package(m[1]))
+                    self.plan_cache=None
+            m=re.search(r'>>>\s+(Emerging|Installing|Unmerging)\s+\((\d{1,9}) of (\d{1,9})\)\s+(\S+)',s,re.I)
+            if m and 1<=int(m[2])<=int(m[3]):
                 if int(m[2])!=self.count: self.pkgstart=clock()
                 self.phase,self.count,self.total,self.pkg=m[1],int(m[2]),int(m[3]),m[4]
             elif s.startswith('>>> '): self.phase=s[4:120]
-            if 'completed emerge (' in s: self.merged+=1
-            if self.i==10 and (m:=re.search(r'Number removed:\s*(\d+)',s)): self.removed=int(m[1])
-            if 'dependency conflict' in s.lower(): self.warnings.add('Dependency conflict')
-            if self.i==3 and re.search(r'\]\s+N\s+',s): self.news+=1; self.warnings.add('News')
-            if self.i==14 and s.startswith('/etc/'): self.configs+=1; self.warnings.add('Config files')
-            if self.i==15 and re.search(r'\d{6}-\d+',s): self.advisories+=1; self.warnings.add('Review GLSAs')
-            if self.i==16 and s.strip(): self.warnings.add('Check services')
-            if self.i==13 and s.startswith('Newer kernel'):
-                self.reboot='recommended'
-                self.warnings.add('Reboot recommended')
-            if self.i==17 and re.search(r'Number to remove:\s*[1-9]',s): self.warnings.add('Orphans remain')
 
     def event(self,kind,v):
         if kind=='data':
             data=base64.b64decode(v)
             self.write(data)
-            self.parse(data)
+            if self.w and not self.display_failed: self.parse(data)
             return
         if self.pending: self.parse(b'\n')
         if kind=='start':
-            self.i=v
+            self.i=Stage(v)
             self.since=self.pkgstart=clock()
             self.count=self.total=0
             self.pkg=self.phase=self.cmd=''
@@ -200,30 +241,46 @@ class Dashboard:
             self.note('$ '+v)
         elif kind=='end':
             self.results[self.i]=v
-            if self.i==13 and v=="ok": self.reboot="no newer kernel detected"
             self.elapsed[self.i]=clock()-self.since
             if v in ('warn','failed'): self.warnings.add(STAGES[self.i])
         elif kind=='error':
             self.errors.append(STAGES[self.i]+' / '+v)
             self.note('! '+self.errors[-1])
-        elif kind=='history': self.times=v
+        elif kind=='history':
+            self.times=v
+            self.plan_cache=None
+        elif kind=='finding':
+            label,count=v
+            self.warnings.add(label)
+            if label=='News': self.news=count
+            elif label=='Config files': self.configs=count
+            elif label=='Review GLSAs': self.advisories=count
+        elif kind=='reboot': self.reboot=v
+        elif kind=='merged' and demo: self.merged=v
 
     def estimate(self,now):
         n=len(STAGES)
-        weights=[statistics.median(self.past.get(str(j),[1])) for j in range(n)]
+        weights=self.weights.copy()
         eta=''
         frac=0
         if self.total: frac=(self.count-1)/self.total
-        if self.plan and 4<=self.i<=5:
-            known=[self.times[p] for p in self.plan if p in self.times]
-            fallback=statistics.median(known or list(self.times.values()) or [60])
-            times=[self.times.get(p,fallback) for p in self.plan]
-            weights[5]=sum(times)
-            if self.i==5 and self.total==len(times) and self.count and package(self.pkg)==self.plan[self.count-1]:
-                remain=sum(times[self.count-1:])-min(now-self.pkgstart,times[self.count-1]*.95)
-                frac=1-remain/sum(times)
+        if self.plan and self.i in (Stage.RESOLVE,Stage.BUILD):
+            if self.plan_cache is None:
+                known=[self.times[p] for p in self.plan if p in self.times]
+                fallback=statistics.median(known or list(self.times.values()) or [60])
+                times=[self.times.get(p,fallback) for p in self.plan]
+                remaining=[0]*(len(times)+1)
+                for j in reversed(range(len(times))):
+                    remaining[j]=remaining[j+1]+times[j]
+                self.plan_cache=times,remaining,len(known)
+            times,remaining,known=self.plan_cache
+            weights[Stage.BUILD]=remaining[0]
+            if (self.i==Stage.BUILD and self.total==len(times) and 1<=self.count<=len(times)
+                    and package(self.pkg)==self.plan[self.count-1]):
+                remain=remaining[self.count-1]-min(now-self.pkgstart,times[self.count-1]*.95)
+                frac=1-remain/remaining[0]
                 if known:
-                    eta='World ~'+duration(remain)+(' low confidence' if len(known)<len(times) else '')
+                    eta='World ~'+duration(remain)+(' low confidence' if known<len(times) else '')
         if not self.past: weights=[1]*n
         for j,result in self.results.items():
             if result=='skip': weights[j]=0
@@ -231,7 +288,7 @@ class Dashboard:
         pct=100*(sum(weights[:self.i])+weights[self.i]*frac)/max(.001,sum(weights))
         self.highwater=max(self.highwater,min(99,int(pct+1e-7)))
         if len(self.results)==n and 'failed' not in self.results.values(): self.highwater=100
-        if self.past and self.i>=5 and self.highwater<100 and self.i not in self.results:
+        if self.past and self.i>=Stage.BUILD and self.highwater<100 and self.i not in self.results:
             remaining=sum(weights[self.i+1:])+max(0,weights[self.i]*(1-frac) if self.total else weights[self.i]-(now-self.since))
             if remaining>0: eta='Finish ~'+time.strftime('%H:%M',time.localtime(time.time()+remaining))+'  '+eta
         return self.highwater,eta
@@ -247,7 +304,7 @@ class Dashboard:
             self.peak=list(map(max,self.peak,[cpu,ram,temp]))
             self.resources=f'CPU {cpu:.0f}%    RAM {ram:.1f} GiB    Free {shutil.disk_usage("/").free/2**30:.1f} GiB    Load {os.getloadavg()[0]:.1f}'+(f'    {temp:.0f}°C' if temp else '')
 
-        if not self.w: return
+        if not self.w or self.lines is None: return True
         w=self.w
         h,b=w.getmaxyx()
         def put(y,t,col=0,bold=False,x=1,limit=None):
@@ -268,7 +325,7 @@ class Dashboard:
             if k in (c.KEY_LEFT,c.KEY_RIGHT): self.left=max(0,self.left+(16 if k==c.KEY_RIGHT else -16))
             if done and k in (ord('q'),ord('Q'),10,13): return True
         w.erase()
-        put(0,('DEMO / ' if demo else '')+'GENTOO   '+self.status+'   '+duration(now-self.start),4 if self.status=='Failed' else 1,True)
+        put(0,('DEMO / ' if demo else 'PREVIEW / ' if preview else '')+'GENTOO   '+self.status+'   '+duration(now-self.start),4 if self.status=='Failed' else 1,True)
         if self.view:
             top=last if self.follow else min(last,self.top)
             put(1,f'LOG   {top+1}–{min(len(self.lines),top+page)} / {len(self.lines)}   '+('following' if self.follow else 'paused'),1)
@@ -305,7 +362,7 @@ class Dashboard:
                 y+=2
             if self.details:
                 panel(y,self.cmd)
-                panel(y+1,f'Plan {len(self.plan)}   With history {sum(p in self.times for p in self.plan)}')
+                panel(y+1,f'Plan {len(self.plan)}   With history {self.plan_cache[2] if self.plan_cache else 0}')
                 y+=2
                 if self.pkg and package(self.pkg) in self.times:
                     panel(y,'Typical build: '+duration(self.times[package(self.pkg)]))
@@ -344,6 +401,50 @@ class Dashboard:
         put(h-1,'Enter or Q to close' if done else 'Ctrl+C interrupt   '+('Simulation' if demo else 'Recording output'),2)
         w.refresh()
 
+    def disable_display(self, error):
+        # A presentation error must never cancel the root worker.
+        self.display_failed=True
+        self.pending=b''
+        self.warnings.add('Dashboard unavailable')
+        self.errors.append('Dashboard disabled / '+str(error))
+        if self.w:
+            try:
+                self.w.erase()
+                self.w.addstr(0,0,'Display unavailable. Maintenance continues. Ctrl+C interrupts.')
+                if self.log: self.w.addstr(1,0,str(self.log.name))
+                self.w.refresh()
+            except Exception:
+                pass
+
+    def refresh(self, done=False):
+        if self.display_failed:
+            return True
+        try:
+            return self.render(done)
+        except Exception as error:
+            self.disable_display(error)
+            return True
+
+    def consume(self,chunk):
+        rows=(self.buffer+chunk).split(b'\n')
+        self.buffer=rows.pop()
+        if len(self.buffer)>16*1024*1024:
+            self.note(self.buffer.decode(errors='replace'))
+            self.buffer=b''
+            self.warnings.add('Oversized event')
+        for row in rows:
+            try:
+                event=json.loads(row)
+                if not isinstance(event,list) or len(event)!=2:
+                    raise ValueError('Unexpected worker output')
+            except (ValueError,RecursionError):
+                self.note(row.decode(errors='replace'))
+                continue
+            try:
+                self.event(*event)
+            except Exception as error:
+                self.disable_display(error)
+
     def shutdown(self,proc):
         self.status='Stopping'
         saved={sig:signal.signal(sig,signal.SIG_IGN)
@@ -352,53 +453,53 @@ class Dashboard:
             proc.terminate()
             self.note('Stopping maintenance. Waiting for subprocesses to exit.')
             deadline=clock()+26
-            while proc.poll() is None and clock()<deadline:
-                self.render()
+            while clock()<deadline:
+                self.refresh()
                 if select.select([proc.stdout],[],[],.1)[0]:
                     data=os.read(proc.stdout.fileno(),65536)
-                    if not data: time.sleep(.05)
-            if proc.returncode not in (None,0,130,-signal.SIGTERM,-signal.SIGINT):
-                self.errors.append('Shutdown was not confirmed. Check maintenance processes before retrying.')
+                    if data:
+                        self.consume(data)
+                        continue
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(.05)
+                elif proc.poll() is not None:
+                    break
             if proc.poll() is None:
                 self.errors.append('Shutdown timed out. Verify maintenance processes before retrying.')
                 if demo:
                     proc.kill()
                     try: proc.wait(timeout=2)
                     except sp.TimeoutExpired: pass
+            elif proc.returncode not in (0,130,-signal.SIGTERM,-signal.SIGINT):
+                self.errors.append('Shutdown was not confirmed. Check maintenance processes before retrying.')
         finally:
             for sig,handler in saved.items(): signal.signal(sig,handler)
 
     def drive(self,args):
         proc=sp.Popen(args,stdout=sp.PIPE,stderr=sp.STDOUT,stdin=sp.DEVNULL)
-        buf=b''
         last=0
         try:
             while True:
                 if clock()-last>.1:
-                    self.render()
+                    self.refresh()
                     last=clock()
                 if not select.select([proc.stdout],[],[],.1)[0]: continue
                 chunk=os.read(proc.stdout.fileno(),65536)
                 if not chunk: break
-                rows=(buf+chunk).split(b'\n')
-                buf=rows.pop()
-                if len(buf)>16*1024*1024:
-                    raise ValueError('Worker event exceeded 16 MiB')
-                for row in rows:
-                    try: event=json.loads(row)
-                    except ValueError:
-                        self.note(row.decode(errors='replace'))
-                        continue
-                    self.event(*event)
-            if buf: self.note(buf.decode(errors='replace'))
+                self.consume(chunk)
             return proc.wait()
+        except BaseException:
+            self.shutdown(proc)
+            raise
         finally:
-            if proc.poll() is None:
-                self.shutdown(proc)
             proc.stdout.close()
+            if self.buffer:
+                self.note(self.buffer.decode(errors='replace'))
+                self.buffer=b''
 
     def run(self,args):
-        before={} if demo else inventory()
+        before={} if demo or preview else inventory()
         try:
             rc=self.drive(args)
             if rc==130: self.status='Interrupted'
@@ -410,28 +511,38 @@ class Dashboard:
             self.note(traceback.format_exc())
             self.status='Failed'
         self.finished=clock()
-        if not demo:
-            after=inventory()
+        if not demo and not preview:
+            try:
+                after=inventory()
+            except OSError as e:
+                self.warnings.add('Package count unavailable')
+                self.errors.append(str(e))
+                after=before
             self.merged=sum(before.get(p)!=v for p,v in after.items())
             self.removed=len(set(before)-set(after))
             for j,r in self.results.items():
                 if r=='ok':
-                    self.past[str(j)]=(self.past.get(str(j),[])+[max(.1,self.elapsed[j])])[-10:]
+                    self.past[Stage(j).name]=(self.past.get(Stage(j).name,[])+[max(.1,self.elapsed[j])])[-10:]
             tmp=state/('durations-'+str(os.getpid())+'.tmp')
             try:
                 tmp.write_text(json.dumps(self.past))
-                tmp.replace(state/'durations-v2.json')
+                tmp.replace(state/'durations-v3.json')
             except OSError as e:
                 self.warnings.add('History unavailable')
                 self.errors.append('Timing history write failed / '+str(e))
         if self.warnings and self.status=='Finished': self.status='Review'
-        summary=f'{self.status}  |  {duration(self.finished-self.start)}  |  Free space change {(shutil.disk_usage("/").free-self.base)/2**20:+.0f} MiB'
+        changes=[]
+        for path,free in self.base.items():
+            try: changes.append(f'{path} {(shutil.disk_usage(path).free-free)/2**20:+.0f} MiB')
+            except OSError: changes.append(f'{path} unavailable')
+        summary=f'{self.status}  |  {duration(self.finished-self.start)}  |  Free space change '+', '.join(changes)
         report=[summary, f'New or rebuilt versions {self.merged}   Retired versions {self.removed}',
                 f'News {self.news}   Config files {self.configs}   Advisory matches {self.advisories}',
                 f'Peak CPU {self.peak[0]:.0f}%   RAM {self.peak[1]:.1f} GiB'+(f'   Temperature {self.peak[2]:.0f}°C' if self.peak[2] else '')]
-        if not demo: report.append('Kernel reboot: '+self.reboot)
+        if preview: report=['Cleanup preview / '+summary]
+        elif not demo: report.append('Kernel reboot: '+self.reboot)
         skipped=[STAGES[j] for j,r in self.results.items() if r=='skip']
-        if skipped: report.append('Skipped: '+', '.join(skipped))
+        if skipped and not preview: report.append('Skipped: '+', '.join(skipped))
         if self.warnings: report.append('Review: '+', '.join(sorted(self.warnings)))
         report+=self.errors
         if self.status in ('Interrupted','Failed'):
@@ -447,9 +558,11 @@ class Dashboard:
             report.extend(self.errors[previous_errors:])
         if self.w and self.status!='Interrupted':
             try:
-                while not self.render(True): time.sleep(.1)
+                while not self.refresh(True): time.sleep(.1)
             except KeyboardInterrupt: pass
-        self.lines.file.close()
+        if self.lines is not None:
+            try: self.lines.file.close()
+            except OSError: pass
         return report,{'Failed':1,'Interrupted':130,'Finished':0,'Review':2}[self.status]
 
 def inventory():
@@ -461,7 +574,7 @@ def inventory():
     return entries
 
 def main():
-    if sys.argv[1:] and not demo: sys.exit('Usage: update [--demo]')
+    if sys.argv[1:] and not (demo or preview): sys.exit('Usage: gentoo-update [--demo | --preview]')
     if os.geteuid()==0: sys.exit('Launch update as your normal user.')
     os.umask(0o077)
     if demo:
@@ -475,7 +588,7 @@ def main():
         except OSError as e: sys.exit('Cannot open maintenance log. Update cancelled. '+str(e))
         helper=os.environ.get('GENTOO_UPDATER_AUTH','sudo')
         if helper not in ('sudo','doas'): sys.exit('Unknown authentication helper')
-        args=[helper,'-n',sys.executable,'-IB',worker]
+        args=[helper,'-n',sys.executable,'-IB',worker]+sys.argv[1:]
     def stop(*_): raise KeyboardInterrupt
     signal.signal(signal.SIGINT,stop)
     signal.signal(signal.SIGTERM,stop)

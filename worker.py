@@ -1,58 +1,145 @@
 """Fixed maintenance sequence. No commands or filenames accepted from the UI."""
-import base64, collections, fcntl, json, os, re, shutil, signal, statistics, subprocess, sys, time
+import base64
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from enum import IntEnum
+import fcntl
+import json
+import os
 from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from system_support import (Preferences, preferences, portage_layout, detect_init,
+from indexes import CACHE, manifest_names, timings
+from system_support import (Layout, Preferences, preferences, portage_layout, detect_init,
                             detect_boot, check_boot_mounts, kernel_status)
 
-cfg = Preferences()
-boot = init = 'unknown'
-layout = None
 
-STAGES = ('Preflight', 'Resume build', 'Sync repositories', 'Gentoo news', 'Resolve world',
-          'Build world', 'Rebuild libraries', 'ELF dependencies', 'Package database',
-          'Preview cleanup', 'Remove orphans', 'Bootloader', 'Cache cleanup',
-          'Kernel status', 'Configuration', 'Security advisories', 'Service health', 'Final dependencies')
+class Stage(IntEnum):
+    def __new__(cls, label):
+        obj = int.__new__(cls, len(cls.__members__))
+        obj._value_ = int(obj)
+        obj.label = label
+        return obj
+
+    PREFLIGHT = 'Preflight'
+    RESUME = 'Resume build'
+    SYNC = 'Sync repositories'
+    NEWS = 'Gentoo news'
+    RESOLVE = 'Resolve world'
+    BUILD = 'Build world'
+    REBUILD = 'Rebuild libraries'
+    ELF = 'ELF dependencies'
+    DATABASE = 'Package database'
+    PREVIEW = 'Preview cleanup'
+    REMOVE = 'Remove orphans'
+    BOOT = 'Bootloader'
+    CACHE = 'Cache cleanup'
+    KERNEL = 'Kernel status'
+    CONFIG = 'Configuration'
+    ADVISORIES = 'Security advisories'
+    SERVICES = 'Service health'
+    FINAL = 'Final dependencies'
+
+
+STAGES = tuple(stage.label for stage in Stage)
+FATAL = {Stage.PREFLIGHT, Stage.RESUME, Stage.SYNC, Stage.RESOLVE, Stage.BUILD}
+CHECKS = {Stage.REBUILD, Stage.ELF, Stage.DATABASE, Stage.PREVIEW}
 COMMON = 'emerge --ask=n --color=n --usepkg=n --jobs=1 --quiet-build=n '
 WORLD = '-vuDU --with-bdeps=y @world'
-PREVIEW = 'emerge --color=n --pretend --depclean --with-bdeps=y'
+# Retain host exclusions in both calculations and execution.
+CLEAN = ('emerge --ask=n --color=n --quiet=n --depclean --with-bdeps=y '
+         '--depclean-lib-check=y --deselect=n')
+PREVIEW = CLEAN + ' --pretend'
 
 
 def emit(kind, value):
-    print(json.dumps([kind,value]), flush=True)
+    print(json.dumps([kind, value]), flush=True)
 
-def package(name):
-    return re.split(r'-(?=\d)',name.split(':')[0],maxsplit=1)[0]
 
-def timings():
-    starts, samples = {}, collections.defaultdict(list)
-    path=layout.log
-    if path.exists():
-        with path.open(errors='replace') as stream:
-            for line in stream:
-                m=re.match(r'(\d+):\s+(>>> emerge|::: completed emerge) \(\d+ of \d+\) (\S+)',line)
-                if not m: continue
-                t,kind,pkg=m.groups()
-                if kind.startswith('>'): starts[pkg]=int(t)
-                elif pkg in starts:
-                    elapsed=int(t)-starts.pop(pkg)
-                    if elapsed>0: samples[package(pkg)].append(elapsed)
-    return {p:statistics.median(v[-5:]) for p,v in samples.items()}
+def cleanup_plan(out, limit=10):
+    from portage.versions import catpkgsplit
+    counts = re.findall(r'^Number to remove:[ \t]*(\d+)[ \t]*$', out, re.M)
+    lists = re.findall(r'^All selected packages:[ \t]*(.*)$', out, re.M)
+    if len(counts) != 1 or len(lists) > 1:
+        raise ValueError('Unrecognized cleanup preview')
+    n = int(counts[0])
+    items = lists[0].split() if lists else []
+    if n > limit or n != len(items) or len(set(items)) != n:
+        raise ValueError('Large or incomplete cleanup list')
+    for atom in items:
+        if (not re.fullmatch(r'=[\w+.-]+/[\w+.-]+-\d[\w+.-]*', atom)
+                or not catpkgsplit(atom[1:]) or atom.startswith(('=sys-kernel/', '=sys-boot/'))):
+            raise ValueError('Protected or unexpected cleanup target: ' + atom)
+    return sorted(items)
 
-def cleanup_plan(out):
-    count=re.search(r'Number to remove:\s*(\d+)',out)
-    if not count: raise ValueError('Unrecognized cleanup preview')
-    n=int(count[1])
-    if not n: return []
-    atoms=re.search(r'^All selected packages:\s*(.+)$',out,re.M)
-    items=atoms[1].split() if atoms else []
-    if n>cfg.max_remove or n!=len(items): raise ValueError('Large or incomplete cleanup list')
-    for a in items:
-        if not re.fullmatch(r'=[\w+.-]+/[\w+.-]+-\d[\w+.-]*',a) or a.startswith(('=sys-kernel/','=sys-boot/')):
-            raise ValueError('Protected or unexpected cleanup target: '+a)
-    return items
 
-def caches():
+def package_state(db, world_dir=Path('/var/lib/portage')):
+    """Include reinstalls of the same CPV and edits to selected packages/sets."""
+    installed = {}
+    for category in db.iterdir():
+        if not category.is_dir() or category.name.startswith('.'):
+            continue
+        for pkg in category.iterdir():
+            if pkg.is_dir() and not pkg.name.startswith('.'):
+                installed[pkg] = (pkg.stat().st_ctime_ns, (pkg/'COUNTER').read_bytes())
+    world = {}
+    for path in (world_dir/'world', world_dir/'world_sets'):
+        try:
+            world[path] = (path.stat().st_ctime_ns, path.read_bytes())
+        except FileNotFoundError:
+            world[path] = None
+    return installed, world
+
+
+# Portage inherits options stored with a resume list. Only resume ordinary
+# source world updates. Unknown modes need an operator to inspect the queue.
+RESUME_OPTIONS = {
+    '--update': (True,), '--deep': (True,), '--reinstall': ('changed-use', 'always'),
+    '--newuse': (True,), '--verbose': (True,), '--quiet': (True,),
+    '--ask': (True,), '--color': ('y', 'n'), '--jobs': (1,),
+    '--with-bdeps': ('y',), '--regex-search-auto': ('y', 'n'),
+    '--quiet-build': ('y', 'n'), '--usepkg': (False,), '--buildpkg': (True,),
+    '--resume': (True,), '--ignore-default-opts': (True,),
+}
+
+
+def resume_pending(database):
+    from portage.versions import catpkgsplit
+    pending = False
+    for key in ('resume', 'resume_backup'):
+        if key not in database:
+            continue
+        queue = database[key]
+        error = RuntimeError(f'Unverified {key} queue. Review emerge --pretend --resume before updating.')
+        if not isinstance(queue, dict) or not isinstance(queue.get('mergelist'), list):
+            raise error
+        if not queue['mergelist']:
+            continue
+        if pending or queue.get('favorites') != ['@world'] or queue.get('binpkgs', []) != []:
+            raise error
+        opts = queue.get('myopts')
+        if isinstance(opts, list) and all(isinstance(k, str) for k in opts):
+            opts = dict.fromkeys(opts, True)
+        if not isinstance(opts, dict) or any(
+                not any(type(v) is type(option) and v == option for option in RESUME_OPTIONS.get(k, ()))
+                for k, v in opts.items()):
+            raise error
+        for row in queue['mergelist']:
+            if (not isinstance(row, list) or len(row) != 4 or row[:2] != ['ebuild', '/']
+                    or row[3] != 'merge' or not isinstance(row[2], str)
+                    or '/' not in row[2] or not catpkgsplit(row[2])):
+                raise error
+        pending = True
+    return pending
+
+
+def caches(cfg, preview=False, index=None):
     import portage
     paths=portage_layout()
     root=paths.dist
@@ -63,26 +150,20 @@ def caches():
     dist,packages=root.resolve(),paths.packages.resolve()
     if dist.is_relative_to(packages) or packages.is_relative_to(dist):
         raise ValueError('Overlapping package and download directories')
-    known=set()
-    for repo in portage.settings.repositories:
-        repo_dir=Path(repo.location)
-        if not repo_dir.is_dir(): raise ValueError('Repository unavailable '+str(repo_dir))
-        for manifest in repo_dir.glob('*/*/Manifest'):
-            for line in manifest.read_bytes().splitlines():
-                if line.startswith(b'DIST '): known.add(line.split()[1])
-    if len(known)<20000: raise ValueError('Incomplete manifest inventory')
+    known = manifest_names(portage.settings.repositories, None if preview else index)
     cutoff=time.time()-cfg.distfile_days*86400
     for item in (root.iterdir() if root.is_dir() else ()):
         if item.name.startswith('.') or item.is_symlink() or not item.is_file(): continue
-        if item.stat().st_ctime<cutoff and item.name.encode() not in known:
-            print('Removing obsolete download',item,flush=True)
+        if item.stat().st_ctime<cutoff and item.name not in known:
+            print('Would remove obsolete download' if preview else 'Removing obsolete download', item, flush=True)
+            if preview: continue
             item.unlink()
     root=paths.packages.resolve()
     if not (root/'Packages').is_file():
         print('No binary package index, skipping archive cleanup')
         return
     from portage.versions import cpv_getkey
-    candidates=collections.defaultdict(list)
+    candidates=defaultdict(list)
     changed=False
     try:
         for stanza in (root/'Packages').read_text().split('\n\n'):
@@ -113,7 +194,8 @@ def caches():
                 if identity is None:
                     if db.exists(): continue
                 elif (db/'BUILD_ID').read_text().strip()!=identity: continue
-                print('Removing excess backup archive',p,flush=True)
+                print('Would remove excess backup archive' if preview else 'Removing excess backup archive', p, flush=True)
+                if preview: continue
                 p.unlink()
                 changed=True
     finally:
@@ -128,7 +210,7 @@ def linkage():
     print('Unresolved ELF objects:',len(broken))
     return int(bool(broken))
 
-def kernel():
+def kernel(cfg):
     from portage.versions import vercmp
     return kernel_status(cfg,os.uname().release,vercmp)
 
@@ -149,143 +231,308 @@ def stop_group(proc):
             time.sleep(.1)
     raise RuntimeError('Maintenance subprocess still present after shutdown')
 
-def run(args):
-    global conflict
-    if isinstance(args,str): args=args.split()
-    emit('cmd',' '.join(args))
-    p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-    tail=b''
-    try:
-        while data:=p.stdout.read1(65536):
-            emit('data',base64.b64encode(data).decode())
-            block=tail[-128:]+data
-            if b'dependency conflict' in block.lower() or b'skipped due to' in block.lower():
-                conflict=True
-            tail=(tail+data)[-262144:]
-        rc=p.wait()
-    except BaseException:
-        for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
-            signal.signal(sig,signal.SIG_IGN)
+class CommandError(RuntimeError):
+    def __init__(self, args, returncode):
+        self.command = tuple(args)
+        self.returncode = returncode
+        super().__init__(f'{args[0]} exited {returncode}')
+
+
+class Tail:
+    def __init__(self, limit=262144):
+        self.parts = deque()
+        self.size = 0
+        self.limit = limit
+
+    def append(self, data):
+        self.parts.append(data)
+        self.size += len(data)
+        while self.size - len(self.parts[0]) >= self.limit:
+            self.size -= len(self.parts.popleft())
+
+    def text(self):
+        return b''.join(self.parts)[-self.limit:].decode(errors='replace')
+
+
+# Only these commands supply line-oriented audit findings. Build output is
+# streamed without decoding or retaining it in the privileged worker.
+FINDINGS = {
+    Stage.NEWS: ('News', re.compile(rb'\]\s+N\s+')),
+    Stage.CONFIG: ('Config files', re.compile(rb'^/etc/')),
+    Stage.ADVISORIES: ('Review GLSAs', re.compile(rb'\d{6}-\d+')),
+    Stage.SERVICES: ('Check services', re.compile(rb'\S')),
+}
+
+
+class Output:
+    def __init__(self, stage):
+        self.rule = FINDINGS.get(stage)
+        self.count = 0
+        self.partial = b''
+        self.overlap = b''
+        self.conflict = False
+
+    def feed(self, data, emerge):
+        if emerge and not self.conflict:
+            block = self.overlap + data.lower()
+            self.conflict = b'dependency conflict' in block or b'skipped due to' in block
+            self.overlap = block[-32:]
+        if self.rule:
+            lines = (self.partial + data).split(b'\n')
+            self.partial = lines.pop()[-65536:]
+            self.count += sum(bool(self.rule[1].search(line)) for line in lines)
+
+
+@dataclass
+class Maintenance:
+    cfg: Preferences
+    preview: bool = False
+    layout: Layout | None = None
+    boot: str = 'unknown'
+    init: str = 'unknown'
+    current: Stage = Stage.PREFLIGHT
+    targets: list = field(default_factory=list)
+    snapshot: tuple | None = None
+    issues: set = field(default_factory=set)
+    findings: set = field(default_factory=set)
+    conflict: bool = False
+
+    def finding(self, name, count=1):
+        self.findings.add(name)
+        emit('finding', [name, count])
+
+    def run(self, args):
+        if isinstance(args, str):
+            args = args.split()
+        emit('cmd', ' '.join(args))
+        output = Output(self.current)
+        tail = Tail() if self.current in (Stage.PREVIEW, Stage.REMOVE, Stage.FINAL,
+                                          Stage.KERNEL, Stage.NEWS) else None
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            stop_group(p)
-        except RuntimeError as e:
-            print(str(e),file=sys.stderr,flush=True)
-            raise SystemExit(1) from e
-        raise
-    finally:
-        p.stdout.close()
-    if rc==1 and args==['eselect','news','list'] and b'News items:' in tail:
-        rc=0
-    if rc: raise RuntimeError(f'{args[0]} exited {rc}')
-    return tail.decode(errors='replace')
+            while data := p.stdout.read1(65536):
+                emit('data', base64.b64encode(data).decode())
+                output.feed(data, args[0] == 'emerge')
+                if tail:
+                    tail.append(data)
+            rc = p.wait()
+        except BaseException:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)
+            try:
+                stop_group(p)
+            except RuntimeError as exc:
+                print(exc, file=sys.stderr, flush=True)
+                raise SystemExit(1) from exc
+            raise
+        finally:
+            p.stdout.close()
+        output.feed(b'\n', False)
+        if output.count:
+            self.finding(output.rule[0], output.count)
+        if output.conflict and not self.conflict:
+            self.conflict = True
+            self.finding('Dependency conflict or skipped update')
+        text = tail.text() if tail else ''
+        if rc == 1 and args == ['eselect', 'news', 'list'] and 'News items:' in text:
+            rc = 0
+        if self.current == Stage.KERNEL and rc in (0, 1) and 'Running:' in text:
+            if 'Missing initramfs' in text or 'Cannot compare' in text or 'Running image absent' in text:
+                emit('reboot', 'review boot files before rebooting')
+            elif 'Newer kernel available:' in text:
+                emit('reboot', 'recommended')
+                self.finding('Reboot recommended')
+            elif not rc:
+                emit('reboot', 'no newer kernel detected')
+        if rc:
+            raise CommandError(args, rc)
+        return text
 
-def internal(name):
-    return run([sys.executable,'-IB',str(Path(__file__).resolve()),name])
+    def internal(self, name):
+        return self.run([sys.executable, '-IB', str(Path(__file__).resolve()), name])
 
-def stage(i):
-    global targets,layout,boot,init
-    if i==0:
-        layout=portage_layout()
-        check_boot_mounts()
-        boot=detect_boot() if cfg.bootloader=='auto' else cfg.bootloader
-        init=detect_init() if cfg.init=='auto' else cfg.init
-        emit('cmd',f'Detected bootloader {boot}, init {init}')
-        tools='emerge emaint glsa-check eselect find'.split()
-        if boot=='grub':
-            tools.append('grub-mkconfig')
-            if not Path('/boot/grub').is_dir(): raise RuntimeError('Missing /boot/grub')
-        for tool in tools:
-            if not shutil.which(tool): raise RuntimeError('Missing '+tool)
-        if not layout.db.is_dir(): raise RuntimeError('Missing package database')
-        for path in (Path('/'),layout.tmp):
-            if shutil.disk_usage(path).free<cfg.min_free_gib*2**30:
-                raise RuntimeError(f'Less than {cfg.min_free_gib} GiB free on {path}')
-        try: emit('history',timings())
-        except OSError: emit('history',{})
-    elif i==1:
-        try: resume=json.loads(layout.resume.read_text()).get('resume')
-        except FileNotFoundError: return 'skip'
-        # Portage can retain the last target after all merges finish.
-        if not resume or not resume.get('mergelist'): return 'skip'
-        if resume.get('favorites')!=['@world'] or resume.get('myopts',{}).get('--buildpkgonly'):
-            raise RuntimeError('Existing unrelated resume queue. Review emerge --pretend --resume before updating.')
-        run(COMMON+'--resume')
-    elif i==2: run('emerge --sync')
-    elif i==3: run('eselect news list')
-    elif i==4: run(COMMON+'--pretend '+WORLD)
-    elif i==5: run(COMMON+WORLD)
-    elif i==6: run(COMMON+'@preserved-rebuild')
-    elif i==7: internal('links')
-    elif i==8:
-        errors=[]
-        for check in ('world','merges','binhost'):
-            try: run('emaint '+check+' --check')
-            except RuntimeError: errors.append(check)
-        if errors: raise RuntimeError('Check failed: '+', '.join(errors))
-    elif i==9:
-        if not cfg.depclean: return 'skip'
-        result=run(PREVIEW)
-        if conflict: raise ValueError('Dependency conflict. Automatic removal disabled.')
-        targets=cleanup_plan(result)
-    elif i==10:
-        if not cfg.depclean or not targets or conflict or any(j in issues for j in (6,7,8,9)): return 'skip'
-        run(['emerge','--ask=n','--depclean','--with-bdeps=y',*targets])
-    elif i==11:
-        if conflict or any(j in issues for j in (6,7,8,9,10)): return 'skip'
-        if boot=='unknown': raise RuntimeError('Bootloader unknown or ambiguous. Review boot entries.')
-        if boot!='grub': return 'skip'
-        check_boot_mounts()
-        run('grub-mkconfig -o /boot/grub/grub.cfg')
-    elif i==12:
-        if not cfg.cache_cleanup: return 'skip'
-        if conflict or any(j in issues for j in (6,7,8,9,10,11)): return 'skip'
-        internal('cache')
-    elif i==13:
-        if cfg.kernel_image=='none': return 'skip'
-        internal('kernel')
-    elif i==14: run("find /etc -name ._cfg* -print")
-    elif i==15: run('glsa-check -n -l affected')
-    elif i==16:
-        if init=='none': return 'skip'
-        if init=='systemd':
-            run('systemctl --failed --no-legend --plain --no-pager')
+    def preflight(self):
+        self.layout = portage_layout()
+        if self.preview:
             return
-        if init!='openrc': raise RuntimeError('Unknown init system. Review services manually.')
-        try: run('rc-status --crashed')
-        except RuntimeError as e:
-            if str(e)!='rc-status exited 1': raise
-    elif i==17: run(PREVIEW)
+        check_boot_mounts()
+        self.boot = detect_boot() if self.cfg.bootloader == 'auto' else self.cfg.bootloader
+        self.init = detect_init() if self.cfg.init == 'auto' else self.cfg.init
+        emit('cmd', f'Detected bootloader {self.boot}, init {self.init}')
+        tools = 'emerge emaint glsa-check eselect find'.split()
+        if self.boot == 'grub':
+            tools.append('grub-mkconfig')
+            if not Path('/boot/grub').is_dir():
+                raise RuntimeError('Missing /boot/grub')
+        for tool in tools:
+            if not shutil.which(tool):
+                raise RuntimeError('Missing ' + tool)
+        if not self.layout.db.is_dir():
+            raise RuntimeError('Missing package database')
+        for path in (Path('/'), self.layout.tmp):
+            if shutil.disk_usage(path).free < self.cfg.min_free_gib * 2**30:
+                raise RuntimeError(f'Less than {self.cfg.min_free_gib} GiB free on {path}')
+        try:
+            emit('history', timings(self.layout.log, CACHE/'timings-v1.json'))
+        except (OSError, ValueError):
+            emit('history', {})
+
+    def resume(self):
+        try:
+            database = json.loads(self.layout.resume.read_text())
+        except FileNotFoundError:
+            return 'skip'
+        if not isinstance(database, dict):
+            raise ValueError('Invalid Portage resume database')
+        if not resume_pending(database):
+            return 'skip'
+        self.run(COMMON + '--ignore-default-opts --resume')
+
+    def preview_cleanup(self):
+        if not self.preview and not self.cfg.depclean:
+            return 'skip'
+        if self.conflict:
+            return 'skip'
+        if not self.preview:
+            self.snapshot = package_state(self.layout.db)
+        text = self.run(PREVIEW)
+        if self.preview:
+            return
+        self.targets = cleanup_plan(text, self.cfg.max_remove)
+
+    def remove(self):
+        if not self.cfg.depclean or not self.targets or self.conflict or self.issues & CHECKS:
+            return 'skip'
+        if self.snapshot is None or package_state(self.layout.db) != self.snapshot:
+            raise RuntimeError('Package or world state changed after preview')
+        targets = cleanup_plan(self.run(PREVIEW), self.cfg.max_remove)
+        if self.conflict or targets != self.targets or package_state(self.layout.db) != self.snapshot:
+            raise RuntimeError('Dependency plan or package state changed. Removal cancelled.')
+        self.run([*CLEAN.split(), *targets])
+
+    def stage(self, stage):
+        self.current = stage
+        if self.preview and stage not in (Stage.PREFLIGHT, Stage.PREVIEW, Stage.CACHE):
+            return 'skip'
+        if stage == Stage.PREFLIGHT:
+            self.preflight()
+        elif stage == Stage.RESUME:
+            return self.resume()
+        elif stage == Stage.SYNC:
+            self.run('emerge --sync')
+        elif stage == Stage.NEWS:
+            self.run('eselect news list')
+        elif stage == Stage.RESOLVE:
+            self.run(COMMON + '--pretend ' + WORLD)
+        elif stage == Stage.BUILD:
+            self.run(COMMON + WORLD)
+        elif stage == Stage.REBUILD:
+            self.run(COMMON + '@preserved-rebuild')
+        elif stage == Stage.ELF:
+            self.internal('links')
+        elif stage == Stage.DATABASE:
+            errors = []
+            for check in ('world', 'merges', 'binhost'):
+                try:
+                    self.run('emaint ' + check + ' --check')
+                except CommandError:
+                    errors.append(check)
+            if errors:
+                raise RuntimeError('Check failed: ' + ', '.join(errors))
+        elif stage == Stage.PREVIEW:
+            return self.preview_cleanup()
+        elif stage == Stage.REMOVE:
+            return self.remove()
+        elif stage == Stage.BOOT:
+            if self.conflict or self.issues & (CHECKS | {Stage.REMOVE}):
+                return 'skip'
+            if self.boot == 'unknown':
+                raise RuntimeError('Bootloader unknown or ambiguous. Review boot entries.')
+            if self.boot != 'grub':
+                return 'skip'
+            check_boot_mounts()
+            self.run('grub-mkconfig -o /boot/grub/grub.cfg')
+        elif stage == Stage.CACHE:
+            if self.preview:
+                self.internal('cache-preview')
+            elif (not self.cfg.cache_cleanup or self.conflict
+                  or self.issues & (CHECKS | {Stage.REMOVE, Stage.BOOT})):
+                return 'skip'
+            else:
+                self.internal('cache')
+        elif stage == Stage.KERNEL:
+            if self.cfg.kernel_image == 'none':
+                return 'skip'
+            self.internal('kernel')
+        elif stage == Stage.CONFIG:
+            self.run('find /etc -name ._cfg* -print')
+        elif stage == Stage.ADVISORIES:
+            self.run('glsa-check -n -l affected')
+        elif stage == Stage.SERVICES:
+            if self.init == 'none':
+                return 'skip'
+            if self.init == 'systemd':
+                self.run('systemctl --failed --no-legend --plain --no-pager')
+            elif self.init == 'openrc':
+                try:
+                    self.run('rc-status --crashed')
+                except CommandError as exc:
+                    if exc.returncode != 1:
+                        raise
+            else:
+                raise RuntimeError('Unknown init system. Review services manually.')
+        elif stage == Stage.FINAL:
+            text = self.run(PREVIEW)
+            result = re.search(r'^Number to remove:\s*(\d+)', text, re.M)
+            if not result:
+                raise ValueError('Unrecognized dependency report')
+            if int(result[1]):
+                self.finding('Orphans remain', int(result[1]))
+
+    def execute(self):
+        for stage in Stage:
+            emit('start', stage)
+            try:
+                result = self.stage(stage) or 'ok'
+            except Exception as exc:
+                self.issues.add(stage)
+                result = 'failed' if stage in FATAL else 'warn'
+                emit('error', str(exc))
+            emit('end', result)
+            if result == 'failed':
+                return 1
+        return 2 if self.issues or self.findings else 0
+
 
 def main():
-    global conflict,targets,issues,cfg
-    conflict=False
-    targets=[]
-    issues=[]
-    if os.geteuid()!=0: raise SystemExit('Requires root privileges')
+    if os.geteuid() != 0:
+        raise SystemExit('Requires root privileges')
     os.chdir('/')
-    cfg=preferences()
-    os.environ.update(NOCOLOR='true',LC_ALL='C.UTF-8')
-    if len(sys.argv)>1:
-        return {'links':linkage,'kernel':kernel,'cache':caches}[sys.argv[1]]()
-    lock=open('/run/gentoo-maintenance.lock','a')
-    try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    except BlockingIOError: emit('error','Already running'); return 1
-    fatal=False
-    for i,name in enumerate(STAGES):
-        emit('start',i)
-        try: result=stage(i) or 'ok'
-        except Exception as e:
-            issues.append(i)
-            fatal=i in (0,1,2,4,5)
-            result='failed' if fatal else 'warn'
-            emit('error',str(e))
-        emit('end',result)
-        if fatal: break
-    return 1 if fatal else 2 if issues else 0
+    cfg = preferences()
+    os.environ.update(NOCOLOR='true', LC_ALL='C.UTF-8')
+    args = sys.argv[1:]
+    if args == ['links']:
+        return linkage()
+    if args == ['kernel']:
+        return kernel(cfg)
+    if args in (['cache'], ['cache-preview']):
+        return caches(cfg, args == ['cache-preview'], CACHE/'manifests-v1.json')
+    if args not in ([], ['--preview']):
+        raise SystemExit('Unknown worker mode')
+    with open('/run/gentoo-maintenance.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            emit('error', 'Already running')
+            return 1
+        return Maintenance(cfg, preview=bool(args)).execute()
 
-if __name__=='__main__':
-    signal.signal(signal.SIGINT,interrupt)
-    signal.signal(signal.SIGTERM,interrupt)
-    signal.signal(signal.SIGHUP,interrupt)
-    try: sys.exit(main())
-    except KeyboardInterrupt: sys.exit(130)
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
