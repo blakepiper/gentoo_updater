@@ -10,6 +10,24 @@ preview=sys.argv[1:]==['--preview']
 worker=str(P(__file__).resolve().with_name('worker.py'))
 state=P(os.environ.get('XDG_STATE_HOME') or P.home()/'.local/state')/'gentoo-updater'
 
+# Only accept structured status lines. A build can start a new pass with
+# a smaller counter, so each reading replaces the previous one.
+NINJA = re.compile(r'\s*\[([0-9]{1,9})/([0-9]{1,9})\]\s+\S')
+CMAKE = re.compile(r'\s*\[\s*([0-9]{1,3})%\]\s+(?:Building|Linking|Built|Generating|Scanning|Performing|Compiling|Creating)\b')
+CARGO = re.compile(r'\s*Building\s+\[[=> .-]*\]\s*([0-9]{1,9})/([0-9]{1,9})\b')
+
+def compilation_progress(line):
+    match=CMAKE.match(line)
+    if match and int(match[1])<=100:
+        return 'CMake',int(match[1])
+    for name,pattern in (('Ninja',NINJA),('Cargo',CARGO)):
+        match=pattern.match(line)
+        if match:
+            done,total=map(int,match.groups())
+            if total and done<=total:
+                return f'{name} {done}/{total}',done*100//total
+    return None
+
 # Static Gentoo artwork. Vertical bars alternate accent and foreground.
 GENTOO = (
     '         -/oyddmdhs+:.',
@@ -149,6 +167,7 @@ class Dashboard:
         self.i=Stage.PREFLIGHT
         self.plan=[]
         self.times={}
+        self.compilation=None
         self.pending=b''
         if w:
             try: self.lines=Lines()
@@ -222,6 +241,13 @@ class Dashboard:
                 if int(m[2])!=self.count: self.pkgstart=clock()
                 self.phase,self.count,self.total,self.pkg=m[1],int(m[2]),int(m[3]),m[4]
             elif s.startswith('>>> '): self.phase=s[4:120]
+            if s.startswith('>>> ') or m or s.lstrip().startswith('::: completed emerge'):
+                self.compilation=None
+            elif self.i in (Stage.BUILD,Stage.RESUME,Stage.REBUILD) and self.total:
+                if self.phase.lower().startswith(('emerging','compiling')):
+                    progress=compilation_progress(s)
+                    if progress is not None:
+                        self.compilation=progress
 
     def event(self,kind,v):
         if kind=='data':
@@ -230,6 +256,7 @@ class Dashboard:
             if self.w and not self.display_failed: self.parse(data)
             return
         if self.pending: self.parse(b'\n')
+        if kind in ('start','end','cmd'): self.compilation=None
         if kind=='start':
             self.i=Stage(v)
             self.since=self.pkgstart=clock()
@@ -358,7 +385,14 @@ class Dashboard:
             y+=1
             if self.total:
                 panel(y,f'{self.count}/{self.total}   {duration(now-self.pkgstart)}   {self.pkg}',2)
-                panel(y+1,self.phase)
+                if self.compilation:
+                    label,percent=self.compilation
+                    size=max(4,min(24,divider-len(label)-11))
+                    filled=size*percent//100
+                    bar='#'*filled+'-'*(size-filled)
+                    panel(y+1,f'{label} [{bar}] {percent}%',2)
+                else:
+                    panel(y+1,self.phase)
                 y+=2
             if self.details:
                 panel(y,self.cmd)

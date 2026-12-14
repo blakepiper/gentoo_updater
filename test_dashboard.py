@@ -27,6 +27,33 @@ class Tests(unittest.TestCase):
             for n in range(35000): ui.lines.append(str(n))
             self.assertEqual(ui.lines[0],'origin')
             ui.lines.file.close()
+    def test_compilation(self):
+        with tempfile.TemporaryFile() as log:
+            u=d.Dashboard(None,log)
+            u.i=w.Stage.BUILD
+            u.parse(b'>>> Emerging (1 of 2) cat/one-1\n>>> Compiling source ...\n')
+            now=time.monotonic()
+            estimate=u.estimate(now)
+            u.parse(b'\x1b[32m[3/')
+            u.parse(b'8]\x1b[0m Compiling C object foo.o\rwarning: foo\n')
+            self.assertEqual(u.compilation,('Ninja 3/8',37))
+            self.assertEqual(u.estimate(now),estimate)
+            u.parse(b'[1/10] Building CXX object bar.o\n')
+            self.assertEqual(u.compilation,('Ninja 1/10',10))
+            u.parse(b'>>> Installing into image ...\n[2/10] Building foo\n')
+            self.assertIsNone(u.compilation)
+            u.parse(b'>>> Emerging (2 of 2) cat/two-1\n[  5%] Building C object foo.o\n')
+            self.assertEqual(u.compilation,('CMake',5))
+            u.parse(b'    Building [==>   ] 2/4: foo\r')
+            self.assertEqual(u.compilation,('Cargo 2/4',50))
+            u.event('end','ok')
+            self.assertIsNone(u.compilation)
+
+    def test_unknown_progress(self):
+        for line in ('CC foo.o','[1/0] Building','[5/4] Linking','[101%] Built target',
+                     '[ 50%] Downloading','Building something 2/3','[99999999999/9] test'):
+            self.assertIsNone(d.compilation_progress(line),line)
+
     def test_times(self):
         with tempfile.TemporaryFile() as log:
             u=d.Dashboard(None,log)
@@ -184,6 +211,7 @@ class Tests(unittest.TestCase):
                 self.assertIn(b'paused',data)
                 self.assertIn('│'.encode(),data)
                 self.assertIn(b'LIVE OUTPUT',data)
+                self.assertIn(b'Ninja ',data)
                 self.assertIn(b'oyddmdhs',data)
                 self.assertIn(b'Interrupted' if interrupt else b'Finished',data)
             finally:

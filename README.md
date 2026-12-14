@@ -75,6 +75,8 @@ Run `python3 -B -m unittest -v` as a normal user on Gentoo with Portage installe
 
 At 96 columns and 15 rows or larger, maintenance appears on the left and live output on the right. Smaller windows stack the panels. Long output wraps in the dashboard. The log viewer splits exceptionally long lines into 64 KiB segments. The session log retains the original bytes, including output received during shutdown. Redirected runs skip scrollback storage. If rendering fails, maintenance continues and the dashboard reports the display failure. The summary reports free space changes once per distinct filesystem containing the root, build directory or caches. Worker findings determine review status even when the dashboard is disabled.
 
+During a build, a second bar replaces the phase label when the live output includes Ninja target counts (including Meson with Ninja), CMake percentage lines or Cargo building counters. It shows the current build pass and can restart within a package. Targets take different amounts of time, so this bar does not affect the overall estimate. Builds without recognized counters keep the phase label. Run `./gentoo-update --demo` to see all three formats and the fallback.
+
 ## Controls
 
 - L or V switches between the dashboard and full log.

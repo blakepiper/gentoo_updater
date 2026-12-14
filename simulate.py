@@ -14,8 +14,12 @@ for j in Stage:
     if j==Stage.BUILD:
         for i in range(1,6):
             line(f'>>> Emerging ({i} of 5) demo/package-{i}')
-            for k in range(25):
-                line(f'Simulated build output {i} / {k}')
+            line('>>> Compiling source ...')
+            for k in range(1,26):
+                if i in (1,5): line(f'[{k}/25] Building CXX object demo-{k}.o')
+                elif i==2: line(f'[{4*k:3}%] Linking C executable demo-{k}')
+                elif i==3: line(f'    Building [{"="*k:25}] {k}/25: demo')
+                else: line(f'CC demo-{k}.o')
                 time.sleep(.06)
             line(f' ::: completed emerge ({i} of 5) demo/package-{i}')
         emit('merged',5)
